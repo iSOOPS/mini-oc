@@ -163,7 +163,20 @@ class _LogsPageState extends ConsumerState<LogsPage> {
                         padding: const EdgeInsets.symmetric(vertical: 1),
                         child: Text(
                           '[${_fmtTs(l.tsMs)}] [${l.source}] ${l.message}',
-                          style: TextStyle(fontSize: 12, fontFamily: 'Menlo', color: color),
+                          // 字体栈：西文等宽优先，中文回退到系统等宽中文字体，
+                          // 避免硬编码 Menlo 导致中文乱码（Menlo 不含中文字形）。
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontFamily: 'monospace',
+                            fontFamilyFallback: const [
+                              'Menlo',
+                              'Consolas',
+                              'PingFang SC',
+                              'Microsoft YaHei',
+                              'Noto Sans Mono CJK SC',
+                            ],
+                            color: color,
+                          ),
                         ),
                       );
                     },

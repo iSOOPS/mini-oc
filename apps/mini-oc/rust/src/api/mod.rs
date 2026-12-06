@@ -563,6 +563,208 @@ pub async fn stop_all() -> Result<(), String> {
     global_supervisor().stop_all().await
 }
 
+/// 更新 opencode v2 到最新版本。
+///
+/// 调用 `opencode upgrade`，将子进程 stdout/stderr 逐行打印到日志缓冲
+/// （source = "opencode"，日志页「opencode」过滤可见）。返回更新结果的最后
+/// 一行输出（含版本号等）。
+///
+/// 说明：
+/// - 更新为网络 + 磁盘 IO 阻塞操作，放到 blocking 线程池执行，避免卡 frb runtime。
+/// - 直接调用真正的 `opencode.exe`（绕过 npm 的 .cmd/shell 包装脚本，否则
+///   spawn 会弹出 cmd/bash 窗口且输出无法经管道捕获）。
+/// - Windows 设置 `CREATE_NO_WINDOW`，避免弹出命令行黑窗。
+pub async fn update_opencode() -> Result<String, String> {
+    use std::io::BufRead;
+
+    crate::logbuf::push_log("opencode", "info", "开始更新 opencode v2…");
+    let bin = resolve_opencode_binary();
+
+    let output = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("upgrade").arg("--print-logs");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 opencode upgrade 失败（检查二进制路径）: {e}"))?;
+
+        // stdout / stderr 各起一个线程逐行读，实时写入日志缓冲。
+        let out = child.stdout.take();
+        let err = child.stderr.take();
+
+        let mut last_line = String::new();
+        if let Some(o) = out {
+            let reader = std::io::BufReader::new(o);
+            for line in reader.lines().map_while(Result::ok) {
+                let clean = strip_ansi(&line);
+                let trimmed = clean.trim();
+                if !trimmed.is_empty() {
+                    last_line = clean.clone();
+                }
+                crate::logbuf::push_log("opencode", "info", &clean);
+            }
+        }
+        if let Some(e) = err {
+            let reader = std::io::BufReader::new(e);
+            for line in reader.lines().map_while(Result::ok) {
+                let clean = strip_ansi(&line);
+                let trimmed = clean.trim();
+                if !trimmed.is_empty() {
+                    last_line = clean.clone();
+                }
+                crate::logbuf::push_log("opencode", "warn", &clean);
+            }
+        }
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("等待 opencode upgrade 结束失败: {e}"))?;
+        Ok::<_, String>((status, last_line))
+    })
+    .await
+    .map_err(|e| format!("更新任务失败: {e}"))??;
+
+    let (status, last_line) = output;
+    if status.success() {
+        // 识别「已是最新版本，跳过」的情况，避免误导为「已更新到新版本」。
+        let skipped = last_line.to_lowercase().contains("already installed")
+            || last_line.to_lowercase().contains("skipped");
+        if skipped {
+            crate::logbuf::push_log("opencode", "info", "opencode 已是最新版本，无需更新");
+            Ok("已是最新版本".to_string())
+        } else {
+            crate::logbuf::push_log("opencode", "info", "opencode v2 更新完成");
+            Ok(last_line)
+        }
+    } else {
+        let msg = format!("opencode upgrade 退出码 {}", status.code().unwrap_or(-1));
+        crate::logbuf::push_log("opencode", "error", &msg);
+        Err(msg)
+    }
+}
+
+/// 定位真正可执行的 opencode 二进制（用于更新等需直接 spawn 的场景）。
+///
+/// 与 [`resolve_opencode_bin`] 的区别：后者在 Windows 上优先返回 npm 生成的
+/// `opencode.cmd`（shell 脚本），`Command::new` 直接 spawn 会弹黑窗且输出不可
+/// 靠捕获。这里在 Windows 上探测并返回真实的 `.exe`（npm 包装脚本的同目录
+/// `node_modules/@opencode/cli/bin/opencode.exe`，或 PATH 上的 `opencode.exe`）。
+fn resolve_opencode_binary() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        // 1) OPENCODE_BIN env / config.opencode_bin 指定了 .exe 路径 → 直接用
+        let configured = resolve_opencode_bin();
+        if configured.to_ascii_lowercase().ends_with(".exe") {
+            return configured;
+        }
+        // 2) 探测真正的 opencode.exe：
+        //    a. 若 configured 是 .cmd/.bat，尝试其同目录 node_modules 下的真实 exe；
+        //    b. PATH 上直接找 opencode.exe。
+        if let Some(exe) = real_opencode_exe_near(&configured) {
+            return exe;
+        }
+        if let Some(exe) = which_opencode_exe_in_path() {
+            return exe;
+        }
+        // 3) 兜底：退回 configured（交由 spawn 报明确错误）
+        return configured;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        resolve_opencode_bin()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn real_opencode_exe_near(configured: &str) -> Option<String> {
+    // npm 生成的 opencode.cmd 位于 <prefix>/opencode.cmd，真实可执行文件在
+    // <prefix>/node_modules/@opencode/cli/bin/opencode.exe。
+    let p = std::path::Path::new(configured);
+    let dir = p.parent()?;
+    let candidate = dir.join("node_modules/@opencode/cli/bin/opencode.exe");
+    if candidate.is_file() {
+        return Some(candidate.to_string_lossy().to_string());
+    }
+    // 若 configured 本身就是带路径的脚本（如 D:\...\opencode.cmd），尝试去掉扩展名
+    // 看同目录是否有同名 .exe。
+    if let Some(stem) = p.file_stem() {
+        let same_dir_exe = dir.join(format!("{}.exe", stem.to_string_lossy()));
+        if same_dir_exe.is_file() {
+            return Some(same_dir_exe.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn which_opencode_exe_in_path() -> Option<String> {
+    std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|dir| dir.join("opencode.exe"))
+            .find(|full| full.is_file())
+            .map(|full| full.to_string_lossy().to_string())
+    })
+}
+
+/// 剥离 ANSI 转义序列（颜色码 / 光标控制）。
+///
+/// opencode 输出带颜色的 TUI 进度（如 `\x1b[90mT\x1b[39m`、`\x1b[34m•\x1b[39m`），
+/// 直接写入日志会留下 `[90m`/`[34m` 等乱码。这里按 CSI 序列（`ESC [` 开头，以
+/// 终结字节 0x40–0x7E 结束）与 8 位 SGR 逐一剥离，保留纯文本。
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // ESC（0x1B）后的控制序列
+        if b == 0x1B {
+            // CSI：ESC [ ... 终结字节 0x40–0x7E
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    let c = bytes[j];
+                    if (0x40..=0x7E).contains(&c) {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            // 其它 ESC 序列（如 ESC ] OSC）：跳过 ESC + 下一个字节
+            i += 1;
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        // 非控制字符：按 UTF-8 边界追加
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else {
+            // 多字节 UTF-8：整字符拷贝（ANSI 序列均为 ASCII，不影响中文）
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                i += 1;
+            }
+            if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                out.push_str(s);
+            }
+        }
+    }
+    out
+}
+
 /// 服务状态快照。
 pub fn service_state() -> ServiceState {
     global_supervisor().state()
@@ -717,4 +919,38 @@ pub fn subscribe_state(sink: StreamSink<ServiceState>) -> Result<(), String> {
 /// Dart 侧收到本调用后同步清空本地 buffer，两者配合实现「清空当前打印的日志」。
 pub fn clear_logs() {
     crate::logbuf::clear_logs();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_ansi;
+
+    #[test]
+    fn strip_ansi_removes_color_codes() {
+        // 真实 opencode 输出样例：\x1b[90mT\x1b[39m 等 SGR 颜色码
+        let input = "\u{1b}[90mT\u{1b}[39m  Upgrade";
+        assert_eq!(strip_ansi(input), "T  Upgrade");
+    }
+
+    #[test]
+    fn strip_ansi_removes_multiple_codes_preserving_text() {
+        let input = "\u{1b}[34m•\u{1b}[39m  Using method: npm";
+        assert_eq!(strip_ansi(input), "•  Using method: npm");
+    }
+
+    #[test]
+    fn strip_ansi_preserves_cjk() {
+        let input = "\u{1b}[33m!\u{1b}[39m  开始更新 opencode v2…";
+        assert_eq!(strip_ansi(input), "!  开始更新 opencode v2…");
+    }
+
+    #[test]
+    fn strip_ansi_plain_text_unchanged() {
+        assert_eq!(strip_ansi("opencode v2 更新完成"), "opencode v2 更新完成");
+    }
+
+    #[test]
+    fn strip_ansi_empty_returns_empty() {
+        assert_eq!(strip_ansi(""), "");
+    }
 }

@@ -229,6 +229,11 @@ final startAllFnProvider = Provider<StartAllFn>((ref) => rust.startAll);
 typedef StopAllFn = Future<void> Function();
 final stopAllFnProvider = Provider<StopAllFn>((ref) => rust.stopAll);
 
+/// 更新 opencode v2 动作（默认直连 rust；测试注入内存实现）。
+typedef UpdateOpencodeFn = Future<String> Function();
+final updateOpencodeFnProvider =
+    Provider<UpdateOpencodeFn>((ref) => rust.updateOpencode);
+
 /// 端口占用错误前缀（Dart 侧常量即可——与 Rust `PORT_ERR_PREFIX` 同值契约，
 /// 由 rust/tests/portkill_test.rs 的 `port_err_prefix_is_machine_readable` 锁定；
 /// 单独 provider 化供测试注入，避免测试环境初始化 frb 桥接）。

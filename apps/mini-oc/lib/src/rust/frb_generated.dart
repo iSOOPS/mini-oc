@@ -76,7 +76,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.11.1';
 
   @override
-  int get rustContentHash => 1150366959;
+  int get rustContentHash => -348835994;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -163,6 +163,8 @@ abstract class RustLibApi extends BaseApi {
   Stream<LogLine> crateApiSubscribeLogs();
 
   Stream<ServiceState> crateApiSubscribeState();
+
+  Future<String> crateApiUpdateOpencode();
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -1004,6 +1006,33 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiSubscribeStateConstMeta =>
       const TaskConstMeta(debugName: "subscribe_state", argNames: ["sink"]);
+
+  @override
+  Future<String> crateApiUpdateOpencode() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 31,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiUpdateOpencodeConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiUpdateOpencodeConstMeta =>
+      const TaskConstMeta(debugName: "update_opencode", argNames: []);
 
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {

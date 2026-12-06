@@ -28,6 +28,27 @@ class ServiceActionBusyNotifier extends Notifier<bool> {
 final serviceActionBusyProvider =
     NotifierProvider<ServiceActionBusyNotifier, bool>(ServiceActionBusyNotifier.new);
 
+/// opencode 更新互斥（独立于服务启停 busy）：更新期间启停按钮/开关应「灰禁」
+/// （不可点、不转圈），而非显示加载转圈——转圈只应属于「正在启停」的语义。
+class UpdateActionBusyNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  /// 运行 [action] 期间置 busy（重入直接忽略）。
+  Future<T> run<T>(Future<T> Function() action) async {
+    if (state) return Future<T>.error('更新进行中');
+    state = true;
+    try {
+      return await action();
+    } finally {
+      state = false;
+    }
+  }
+}
+
+final updateActionBusyProvider =
+    NotifierProvider<UpdateActionBusyNotifier, bool>(UpdateActionBusyNotifier.new);
+
 /// 仪表盘：服务双开关 + 运行状态 + 账户卡。
 class HomePage extends ConsumerStatefulWidget {
   const HomePage({super.key});
@@ -139,11 +160,52 @@ class _HomePageState extends ConsumerState<HomePage> {
     }
   }
 
+  /// 「更新oc」确认框。返回 true = 用户确认更新。
+  Future<bool> _showUpdateConfirmDialog() async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('更新 opencode'),
+        content: const Text(
+          '将把 opencode 更新到最新版本（v2）。\n'
+          '更新过程可能需要几分钟，日志会打印到「日志」页的 opencode 来源中。\n'
+          '是否继续？',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认更新'),
+          ),
+        ],
+      ),
+    );
+    return result ?? false;
+  }
+
+  /// 执行 opencode 更新（经「更新oc」按钮，弹框确认后调用）。
+  Future<void> _updateOpencode() async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final busy = ref.read(updateActionBusyProvider.notifier);
+    final confirmed = await _showUpdateConfirmDialog();
+    if (!confirmed || !mounted) return;
+    try {
+      final detail = await busy.run(() => ref.read(updateOpencodeFnProvider)());
+      if (!mounted) return;
+      messenger?.showSnackBar(
+          SnackBar(content: Text(detail.isEmpty ? 'opencode 更新完成 ✓' : 'opencode 更新完成：$detail')));
+    } catch (e) {
+      if (!mounted) return;
+      messenger?.showSnackBar(SnackBar(content: Text('更新失败：$e')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authProvider);
     final stateAsync = ref.watch(serviceStateProvider);
     final starting = ref.watch(serviceActionBusyProvider);
+    final updating = ref.watch(updateActionBusyProvider);
     final scheme = Theme.of(context).colorScheme;
 
     final st = stateAsync.value;
@@ -208,9 +270,16 @@ class _HomePageState extends ConsumerState<HomePage> {
                   children: [
                     const Text('服务', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
                     const Spacer(),
+                    // 「更新oc」：确认后更新 opencode v2（日志打印到 opencode 来源）
+                    OutlinedButton.icon(
+                      onPressed: (starting || updating) ? null : _updateOpencode,
+                      icon: const Icon(Icons.system_update_alt, size: 18),
+                      label: const Text('更新oc'),
+                    ),
+                    const SizedBox(width: 8),
                     // 任一在跑 →「停止全部」；全停 →「启动全部」
                     FilledButton.tonal(
-                      onPressed: starting
+                      onPressed: (starting || updating)
                           ? null
                           : () => running
                               ? _stop(_StopKind.all)
@@ -228,6 +297,8 @@ class _HomePageState extends ConsumerState<HomePage> {
                   busy: starting,
                   // 门控：未绑定设备置灰 + 引导
                   enabled: auth.boundDevice != null,
+                  // 更新期间硬禁用（灰禁，不转圈、不引导）
+                  disabled: updating,
                   onDisabledTap: () => _showBindGuide(context),
                   // toggle 语义：开 → 停隧道保本地；关 → 仅起隧道
                   onChanged: (_) => tunnelOn ? _stop(_StopKind.tunnel) : _start(_StartKind.tunnel),
@@ -240,6 +311,8 @@ class _HomePageState extends ConsumerState<HomePage> {
                   active: serveOn,
                   busy: starting,
                   enabled: true,
+                  // 更新期间硬禁用（灰禁，不转圈、不引导）
+                  disabled: updating,
                   // toggle 语义：开 → 停 serve 保隧道；关 → 仅起 serve
                   onChanged: (_) => serveOn ? _stop(_StopKind.local) : _start(_StartKind.local),
                 ),
@@ -356,6 +429,7 @@ class _SwitchTile extends StatelessWidget {
     required this.enabled,
     required this.onChanged,
     this.onDisabledTap,
+    this.disabled = false,
   });
 
   final String title;
@@ -363,28 +437,40 @@ class _SwitchTile extends StatelessWidget {
   final IconData icon;
   final bool active;
   final bool busy;
+
+  /// 门控可用性（未绑定设备等）：置灰 + 点击触发 [onDisabledTap] 引导。
   final bool enabled;
+
+  /// 更新等外部操作期间的「硬禁用」：整行置灰、Switch 关闭交互，但不转圈、
+  /// 不触发引导（区别于 [enabled] 的语义）。
+  final bool disabled;
   final ValueChanged<bool> onChanged;
   final VoidCallback? onDisabledTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final hardDisabled = disabled || !enabled;
     return Opacity(
-      opacity: enabled ? 1 : 0.45,
+      opacity: hardDisabled ? 0.45 : 1,
       child: ListTile(
         leading: Icon(icon, color: active ? scheme.primary : scheme.onSurfaceVariant),
         title: Text(title),
         subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
+        // busy（启停进行中）→ 转圈；disabled（更新中）→ 仅置灰不转圈。
         trailing: busy
             ? const SizedBox(
                 width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
             : Switch(
                 value: active,
-                // 门控：未启用时不响应（三层门控之 UI 层）
-                onChanged: enabled ? onChanged : null,
+                // 门控：硬禁用或未启用时不响应（三层门控之 UI 层）
+                onChanged: hardDisabled ? null : onChanged,
               ),
-        onTap: !enabled ? onDisabledTap : (busy ? null : () => onChanged(!active)),
+        onTap: disabled
+            ? null
+            : (!enabled
+                ? onDisabledTap
+                : (busy ? null : () => onChanged(!active))),
       ),
     );
   }
